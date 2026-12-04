@@ -5,27 +5,33 @@
 set -e
 cd "$(dirname "$0")"
 
+PY=$(command -v python3 || command -v python || true)
+if [ -z "$PY" ]; then
+  echo "Python 3 is required (python3 or python on PATH)." >&2
+  exit 1
+fi
+
 echo "=== Raptor Residual — one-command taster ==="
 echo "Initialising clean 33-engine stack..."
-python demo.py init
+"$PY" demo.py init
 
 echo
 echo "--- Scenario ---"
-python demo.py check R7 --twin 0.85
-python demo.py gap R12 --hours 4
-python demo.py anomaly R5
-python demo.py sensors R9 --pressure 450 --rpm 35000 --temp 40
+"$PY" demo.py check R7 --twin 0.85
+"$PY" demo.py gap R12 --hours 4
+"$PY" demo.py anomaly R5
+"$PY" demo.py sensors R9 --pressure 450 --rpm 35000 --temp 40
 
 echo
 echo "--- Stack decision ---"
-python demo.py status -v
+"$PY" demo.py status -v
 
 echo
 echo "--- Recent decision log ---"
-python demo.py log -n 6
+"$PY" demo.py log -n 6
 
 echo
-python demo.py report
+"$PY" demo.py report
 echo
 echo "Taster complete. Full static fire is required because of the anomaly and hard-limit sensor reading."
 echo "Files written: stack.json  decisions.jsonl  report.json"

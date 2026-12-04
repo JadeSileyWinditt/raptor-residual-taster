@@ -16,6 +16,8 @@ One-command demonstration of a restart-safe residual confidence decision layer f
 bash setup_and_run.sh
 ```
 
+Requirements: Bash and Python 3 (`python3` or `python` on PATH). There are no third-party packages.
+
 It initialises a clean 33-engine stack, applies a short scenario (twin boost, gap, anomaly, hard-limit sensor reading), and prints the stack decision together with a recent decision log.
 
 ## Telemetry example
@@ -29,7 +31,7 @@ Copyright © 2026 Jade Siley-Winditt. All rights reserved.
 
 This taster is provided for evaluation only.  
 The full implementation is **not open source**.  
-Commercial licenses are available — contact for terms.
+Commercial licenses are available — contact jadeavsileywinditt@gmail.com for terms.
 
 ## Release Date
 
