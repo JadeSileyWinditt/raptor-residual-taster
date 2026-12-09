@@ -37,9 +37,9 @@ echo
 "$PY" -c "
 import json
 d = json.load(open('report.json'))['stack_decision']
-if d['requires_full_static_fire']:
-    print('Taster complete. Full static fire required for: ' + ', '.join(d['engines_requiring_fire']))
-else:
-    print('Taster complete. No full static fire required.')
+stack = 'REQUIRED' if d['requires_full_static_fire'] else 'not required'
+print(f\"Taster complete. Stack full static fire: {stack} ({d['healthy_engines']} healthy, floor {d['min_healthy']}).\")
+if d['engines_requiring_fire']:
+    print('Engines requiring their own static fire: ' + ', '.join(d['engines_requiring_fire']))
 "
 echo "Files written: stack.json  decisions.jsonl  report.json"
