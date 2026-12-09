@@ -16,7 +16,7 @@ One-command demonstration of a restart-safe residual confidence decision layer f
 bash setup_and_run.sh
 ```
 
-Requirements: Bash and Python 3.9 or newer (`python3` or `python` on PATH). There are no third-party packages.
+Requirements: Bash and Python 3.10 or newer (`python3` or `python` on PATH). There are no third-party packages.
 
 It initialises a clean 33-engine stack, applies a short scenario (twin boost, gap, anomaly, hard-limit sensor reading), and prints the stack decision together with a recent decision log.
 
