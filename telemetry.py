@@ -50,12 +50,21 @@ def apply_telemetry_stream(
         if "gap_hours" in ev and ev["gap_hours"]:
             update_with_gap(eng, gap_seconds=float(ev["gap_hours"]) * 3600)
 
-        # Sensor reading
+        # Sensor reading. An absent channel is unknown, not nominal.
+        def reading(key: str) -> Optional[float]:
+            value = ev.get(key)
+            return None if value is None else float(value)
+
         obs = SensorObservation(
-            chamber_pressure_bar=float(ev.get("pressure", 300)),
-            turbopump_rpm=float(ev.get("rpm", 35000)),
-            temperature_c=float(ev.get("temp", 40)),
+            chamber_pressure_bar=reading("pressure"),
+            turbopump_rpm=reading("rpm"),
+            temperature_c=reading("temp"),
         )
+        if obs.chamber_pressure_bar is None and obs.turbopump_rpm is None and obs.temperature_c is None:
+            # No readings at all: nothing was observed, so no isolated check is credited.
+            if log:
+                log.append(eng, "telemetry", "no sensor readings; check not credited")
+            continue
         anomaly, burn, reason = evaluate_sensors(obs)
         twin = float(ev.get("twin", 0.0))
 

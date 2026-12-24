@@ -12,6 +12,7 @@ if [ -z "$PY" ]; then
 fi
 
 echo "=== Raptor Residual — one-command taster ==="
+rm -f stack.json decisions.jsonl report.json
 echo "Initialising clean 33-engine stack..."
 "$PY" demo.py init
 
@@ -33,5 +34,12 @@ echo "--- Recent decision log ---"
 echo
 "$PY" demo.py report
 echo
-echo "Taster complete. Full static fire is required because of the anomaly and hard-limit sensor reading."
+"$PY" -c "
+import json
+d = json.load(open('report.json'))['stack_decision']
+if d['requires_full_static_fire']:
+    print('Taster complete. Full static fire required for: ' + ', '.join(d['engines_requiring_fire']))
+else:
+    print('Taster complete. No full static fire required.')
+"
 echo "Files written: stack.json  decisions.jsonl  report.json"

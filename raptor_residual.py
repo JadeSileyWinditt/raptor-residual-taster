@@ -3,13 +3,18 @@ Modular residual confidence verification for Raptor-style engines.
 
 Explicit decision layer:
 - Persistent residual confidence per engine
-- Integrity field that only drops on clear anomaly or contradiction
+- Integrity field that only drops on clear anomaly or contradiction, and stays
+  dropped until reset_after_static_fire() records a real static fire
 - Missing history is never an error
 - Isolated checks and DigitalTwin agreement can stand in for full static fire
 - JSON persistence and multi-engine stack aggregation
 """
 
+from __future__ import annotations
+
+import hashlib
 import json
+import os
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Optional, Dict, List
@@ -34,6 +39,7 @@ class EngineResidual:
     fire_threshold: float = 0.3
     decay_per_day: float = 0.04
     twin_boost_threshold: float = 0.7
+    decayed_until: Optional[datetime] = None
 
     def to_dict(self) -> Dict:
         return {
@@ -47,6 +53,7 @@ class EngineResidual:
             "fire_threshold": self.fire_threshold,
             "decay_per_day": self.decay_per_day,
             "twin_boost_threshold": self.twin_boost_threshold,
+            "decayed_until": self.decayed_until.isoformat() if self.decayed_until else None,
         }
 
     @classmethod
@@ -65,6 +72,7 @@ class EngineResidual:
             fire_threshold=data.get("fire_threshold", 0.3),
             decay_per_day=data.get("decay_per_day", 0.04),
             twin_boost_threshold=data.get("twin_boost_threshold", 0.7),
+            decayed_until=datetime.fromisoformat(data["decayed_until"]) if data.get("decayed_until") else None,
         )
 
 
@@ -87,6 +95,12 @@ def isolated_check(
     burn_missing_increment: float = 0.0,
 ) -> EngineResidual:
     residual.last_confirmation = now_utc()
+    residual.decayed_until = residual.last_confirmation
+    if residual.integrity == IntegrityState.DROPPED:
+        # A dropped engine stays dropped. Only reset_after_static_fire() clears it;
+        # isolated checks cannot stand in for the static fire once integrity has dropped.
+        residual.residual_confidence = 0.0
+        return residual
     if anomaly_detected:
         residual.integrity = IntegrityState.DROPPED
         residual.residual_confidence = 0.0
@@ -98,10 +112,8 @@ def isolated_check(
         return residual
     if digital_twin_agreement >= residual.twin_boost_threshold and observation_ok:
         residual.residual_confidence = min(1.0, residual.residual_confidence + 0.15)
-        residual.integrity = IntegrityState.INTACT
     elif observation_ok:
         residual.residual_confidence = min(1.0, residual.residual_confidence + 0.05)
-        residual.integrity = IntegrityState.INTACT
     else:
         residual.residual_confidence = max(0.0, residual.residual_confidence - 0.1)
     return residual
@@ -111,9 +123,12 @@ def apply_time_decay(residual: EngineResidual, now: Optional[datetime] = None) -
     if residual.integrity == IntegrityState.DROPPED or residual.last_confirmation is None:
         return residual
     now = now or now_utc()
-    elapsed_days = (now - residual.last_confirmation).total_seconds() / 86400.0
+    # Decay only the time not already decayed, so repeated calls do not double-count.
+    start = residual.decayed_until or residual.last_confirmation
+    elapsed_days = (now - start).total_seconds() / 86400.0
     if elapsed_days > 0:
         residual.residual_confidence = max(0.0, residual.residual_confidence - residual.decay_per_day * elapsed_days)
+        residual.decayed_until = now
     return residual
 
 
@@ -129,7 +144,9 @@ class DigitalTwin:
     def agreement(self, engine_id: str, observation: Optional[dict] = None) -> float:
         if self.fixed_agreement is not None:
             return max(0.0, min(1.0, self.fixed_agreement))
-        base = 0.75 + (hash(engine_id) % 20 - 10) / 100.0
+        # Deterministic per engine id (Python's hash() of a str changes between runs).
+        h = int.from_bytes(hashlib.sha256(engine_id.encode()).digest()[:4], "big")
+        base = 0.75 + (h % 20 - 10) / 100.0
         return max(0.0, min(1.0, base))
 
 
@@ -172,6 +189,7 @@ def reset_after_static_fire(residual: EngineResidual) -> EngineResidual:
     residual.residual_confidence = 1.0
     residual.burn_missing_box = 0.0
     residual.last_confirmation = now_utc()
+    residual.decayed_until = residual.last_confirmation
     return residual
 
 
@@ -257,7 +275,10 @@ class EngineStack:
         return stack
 
     def save(self, path: str | Path) -> None:
-        Path(path).write_text(json.dumps(self.to_dict(), indent=2))
+        path = Path(path)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(self.to_dict(), indent=2))
+        os.replace(tmp, path)
 
     @classmethod
     def load(cls, path: str | Path) -> "EngineStack":

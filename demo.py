@@ -3,11 +3,11 @@
 One-command demo / CLI for the Raptor residual confidence decision layer.
 
 Usage examples:
-  python demo.py init
-  python demo.py check R7 --twin 0.82
-  python demo.py gap R12 --hours 3
-  python demo.py anomaly R5
-  python demo.py status
+  python3 demo.py init
+  python3 demo.py check R7 --twin 0.82
+  python3 demo.py gap R12 --hours 3
+  python3 demo.py anomaly R5
+  python3 demo.py status
 """
 
 import argparse
@@ -67,7 +67,7 @@ def cmd_check(args):
     )
     log.append(eng, "check", f"twin={twin_score:.2f} bad={args.bad} burn={args.burn}")
     save_stack(stack, args.file)
-    fire = eng.integrity.value == "dropped" or eng.residual_confidence < eng.fire_threshold
+    fire = needs_full_static_fire(eng)
     print(f"{args.engine}: confidence={eng.residual_confidence:.2f} integrity={eng.integrity.value} "
           f"{'→ FORCE FIRE' if fire else '→ residual OK'}")
 
@@ -172,7 +172,7 @@ def cmd_status(args):
         print("\nPer-engine:")
         for eid in sorted(stack.engines.keys(), key=lambda x: int(x[1:]) if x[1:].isdigit() else x):
             eng = stack.engines[eid]
-            flag = "FORCE" if (eng.integrity.value == "dropped" or eng.residual_confidence < 0.3) else "ok"
+            flag = "FORCE" if needs_full_static_fire(eng) else "ok"
             print(f"  {eid:4}  conf={eng.residual_confidence:.2f}  {eng.integrity.value:7}  gaps={eng.history_gaps}  [{flag}]")
 
 def cmd_reset(args):
