@@ -12,7 +12,7 @@ Explicit decision layer:
 
 from __future__ import annotations
 
-import hashlib
+import math
 import json
 import os
 from dataclasses import dataclass, field, asdict
@@ -136,18 +136,125 @@ def needs_full_static_fire(residual: EngineResidual) -> bool:
     return residual.integrity == IntegrityState.DROPPED or residual.residual_confidence < residual.fire_threshold
 
 
-class DigitalTwin:
-    def __init__(self, fixed_agreement: Optional[float] = None, noise: float = 0.05):
-        self.fixed_agreement = fixed_agreement
-        self.noise = noise
+# Digital-twin reference point and normalisation (see docs/digital_twin_agreement.md).
+# The reference is the centre of the taster's own nominal bands. It is a taster
+# design value, not a measured Raptor operating point.
+TWIN_REF_CHAMBER_PRESSURE_BAR = 300.0   # [bar]  centre of (250, 350) bar
+TWIN_REF_TURBOPUMP_RPM = 35000.0        # [rpm]  centre of (30000, 40000) rpm
+TWIN_RESIDUAL_SCALE = 1.0               # [-]    agreement reaches 0 when |residual| = 1.0 * p_ref
 
-    def agreement(self, engine_id: str, observation: Optional[dict] = None) -> float:
+
+@dataclass(frozen=True)
+class TwinResult:
+    """Digital-twin agreement between the reduced-order model and the observed sensors.
+
+    agreement              [-]    A in [0, 1]; None when it cannot be computed (a channel missing
+                                  or the engine not running, N <= 0)
+    status                 "computed" | "not_running" | "missing_pressure" | "missing_rpm" | "missing_both"
+    chamber_pressure_bar   [bar]  observed chamber pressure
+    turbopump_rpm          [rpm]  observed turbopump speed
+    predicted_pressure_bar [bar]  model pressure p_hat = p_ref * N / N_ref
+    residual_bar           [bar]  p_obs - p_hat
+    normalised_residual    [-]    r = (p_obs - p_hat) / p_ref
+    """
+
+    agreement: Optional[float]
+    status: str
+    chamber_pressure_bar: Optional[float] = None
+    turbopump_rpm: Optional[float] = None
+    predicted_pressure_bar: Optional[float] = None
+    residual_bar: Optional[float] = None
+    normalised_residual: Optional[float] = None
+
+
+class DigitalTwin:
+    """Reduced-order digital twin: predicts chamber pressure from turbopump speed.
+
+    Model. For a turbopump of fixed geometry the pump affinity laws give a volume
+    flow Q proportional to shaft speed N (Q / (N D^3) constant at similar operating
+    points; e.g. Dixon and Hall, Fluid Mechanics and Thermodynamics of
+    Turbomachinery). For a choked nozzle the chamber pressure is proportional to
+    mass flow, m_dot = p_c A_t / c* (Sutton and Biblarz, Rocket Propulsion
+    Elements). With propellant density and c* approximately constant along the
+    operating line,
+
+        p_c  proportional to  m_dot  proportional to  N,
+
+    so the twin is the straight line through the origin fixed by one reference point,
+
+        p_hat_c(N) = p_ref * N / N_ref                       [bar].
+
+    Agreement. With the residual normalised by the reference pressure,
+
+        r = (p_obs - p_hat_c(N_obs)) / p_ref                 [-],
+        A = max(0, 1 - |r| / s),   s = TWIN_RESIDUAL_SCALE   [-],
+
+    A = 1 when the observed pressure equals the model, and A falls linearly to 0
+    when the pressure residual reaches s * p_ref. With s = 1 and p_ref = 300 bar,
+    A >= 0.7 exactly when |p_obs - p_hat_c| <= 90 bar.
+
+    The temperature channel (-50..120 C) is not a combustion temperature (chamber
+    gas is thousands of kelvin), so it has no model link here and is not used.
+
+    Missing data is unknown, never agreement: if either channel is missing, or
+    N <= 0 (engine not running), agreement is None and callers must not boost.
+    """
+
+    def __init__(
+        self,
+        fixed_agreement: Optional[float] = None,
+        ref_chamber_pressure_bar: float = TWIN_REF_CHAMBER_PRESSURE_BAR,
+        ref_turbopump_rpm: float = TWIN_REF_TURBOPUMP_RPM,
+        residual_scale: float = TWIN_RESIDUAL_SCALE,
+    ):
+        if not ref_chamber_pressure_bar > 0 or not ref_turbopump_rpm > 0 or not residual_scale > 0:
+            raise ValueError("twin reference pressure, reference speed and residual scale must be positive")
+        if fixed_agreement is not None and not 0.0 <= fixed_agreement <= 1.0:
+            raise ValueError("fixed_agreement must be in [0, 1]")
+        self.fixed_agreement = fixed_agreement
+        self.ref_chamber_pressure_bar = float(ref_chamber_pressure_bar)
+        self.ref_turbopump_rpm = float(ref_turbopump_rpm)
+        self.residual_scale = float(residual_scale)
+
+    @staticmethod
+    def _reading(observation, *names: str) -> Optional[float]:
+        if observation is None:
+            return None
+        for name in names:
+            value = observation.get(name) if isinstance(observation, dict) else getattr(observation, name, None)
+            if value is not None:
+                value = float(value)
+                if not math.isfinite(value):
+                    raise ValueError(f"{name} must be finite, got {value!r}")
+                return value
+        return None
+
+    def evaluate(self, observation=None) -> TwinResult:
+        """Full twin result for a SensorObservation or a dict with pressure/rpm keys."""
+        p = self._reading(observation, "chamber_pressure_bar", "pressure")
+        n = self._reading(observation, "turbopump_rpm", "rpm")
+        if p is not None and p < 0:
+            raise ValueError(f"chamber pressure must be non-negative, got {p!r} bar")
+        if p is None or n is None:
+            status = "missing_both" if p is None and n is None else ("missing_pressure" if p is None else "missing_rpm")
+            return TwinResult(None, status, p, n)
+        if n <= 0:
+            return TwinResult(None, "not_running", p, n)
+        predicted = self.ref_chamber_pressure_bar * n / self.ref_turbopump_rpm
+        residual = p - predicted
+        r = residual / self.ref_chamber_pressure_bar
+        agreement = max(0.0, 1.0 - abs(r) / self.residual_scale)
+        return TwinResult(agreement, "computed", p, n, predicted, residual, r)
+
+    def agreement(self, engine_id: str, observation=None) -> Optional[float]:
+        """Agreement in [0, 1], or None when it cannot be computed from the observation.
+
+        engine_id is kept for callers; the model is the same for every engine of
+        the same type. fixed_agreement returns an externally supplied value.
+        """
         if self.fixed_agreement is not None:
-            return max(0.0, min(1.0, self.fixed_agreement))
-        # Deterministic per engine id (Python's hash() of a str changes between runs).
-        h = int.from_bytes(hashlib.sha256(engine_id.encode()).digest()[:4], "big")
-        base = 0.75 + (h % 20 - 10) / 100.0
-        return max(0.0, min(1.0, base))
+            return self.fixed_agreement
+        return self.evaluate(observation).agreement
 
 
 @dataclass

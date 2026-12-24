@@ -17,8 +17,29 @@ from raptor_residual import (
     isolated_check,
     update_with_gap,
     DecisionLog,
+    DigitalTwin,
     now_utc,
 )
+
+TWIN = DigitalTwin()
+
+
+def twin_agreement_for_event(ev: Dict) -> tuple:
+    # Twin agreement for one telemetry event.
+
+    # An explicit twin value in the event is an externally supplied agreement and
+    # is used as given. Otherwise the agreement is computed by the digital twin from
+    # the event's chamber pressure [bar] and turbopump speed [rpm]. If it cannot be
+    # computed (a channel missing, or the engine not running) the agreement is
+    # unknown and 0.0 is passed on, so no twin boost is credited.
+    # Returns (agreement_used, source).
+    if ev.get("twin") is not None:
+        return float(ev["twin"]), "supplied"
+    result = TWIN.evaluate(ev)
+    if result.agreement is None:
+        return 0.0, f"unknown ({result.status})"
+    return result.agreement, "computed"
+
 
 
 def load_stream(path: Path) -> List[Dict]:
@@ -38,7 +59,8 @@ def apply_telemetry_stream(
     Apply a sequence of sensor events to the stack.
     Each event is a dict with at least:
       - engine_id
-      - optional: pressure, rpm, temp, twin, gap_hours
+      - optional: pressure [bar], rpm, temp [degC], twin (externally supplied agreement), gap_hours
+    When twin is absent, the digital twin computes the agreement from pressure and rpm.
     """
     for ev in events:
         engine_id = ev.get("engine_id") or ev.get("engine")
@@ -66,7 +88,7 @@ def apply_telemetry_stream(
                 log.append(eng, "telemetry", "no sensor readings; check not credited")
             continue
         anomaly, burn, reason = evaluate_sensors(obs)
-        twin = float(ev.get("twin", 0.0))
+        twin, twin_source = twin_agreement_for_event(ev)
 
         isolated_check(
             eng,
@@ -77,7 +99,7 @@ def apply_telemetry_stream(
         )
 
         if log:
-            log.append(eng, "telemetry", reason or f"twin={twin}")
+            log.append(eng, "telemetry", f"{reason}; twin={twin:.3f} ({twin_source})")
 
     return stack
 
