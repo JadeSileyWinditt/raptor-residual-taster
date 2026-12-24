@@ -17,7 +17,7 @@ import json
 import os
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
-from typing import Optional, Dict, List
+from typing import Optional, Dict, List, Tuple
 from enum import Enum
 from pathlib import Path
 
@@ -160,6 +160,29 @@ class SensorObservation:
     temperature_range: tuple = (-50.0, 120.0)
 
 
+HARD_LIMIT_MARGIN = 0.2
+
+
+def hard_limits(low: float, high: float, margin: float = HARD_LIMIT_MARGIN) -> Tuple[float, float]:
+    """Hard (anomaly) limits that sit ``margin`` beyond each soft bound, in the bound's own units.
+
+        hard_low  = low  - margin * |low|
+        hard_high = high + margin * |high|
+
+    For positive bounds this equals the earlier low * 0.8 / high * 1.2, so the
+    pressure and turbopump limits are unchanged. For a negative lower bound
+    (e.g. -50 C) the earlier low * 0.8 gave -40 C, *inside* the soft band; this
+    form gives -60 C, outside it. The ordering hard_low <= low <= high <= hard_high
+    holds for any signs. Note the margin is relative to the bound's numerical
+    value, so for an offset scale such as Celsius it depends on where zero sits.
+    """
+    if high < low:
+        raise ValueError("soft range must satisfy low <= high")
+    if margin < 0:
+        raise ValueError("margin must be non-negative")
+    return low - margin * abs(low), high + margin * abs(high)
+
+
 def evaluate_sensors(obs: SensorObservation) -> tuple:
     reasons = []
     anomaly = False
@@ -169,7 +192,8 @@ def evaluate_sensors(obs: SensorObservation) -> tuple:
         nonlocal anomaly, burn
         if value is None:
             return
-        if value < low * 0.8 or value > high * 1.2:
+        hard_low, hard_high = hard_limits(low, high)
+        if value < hard_low or value > hard_high:
             anomaly = True
             reasons.append(f"{name} hard limit")
         elif value < low or value > high:
@@ -233,6 +257,21 @@ class DecisionLog:
 
 @dataclass
 class EngineStack:
+    """Engines of one vehicle stack and the stack-level static-fire decision.
+
+    Two rules, kept separate:
+
+    * Engine level: every engine for which ``needs_full_static_fire(engine)`` is
+      true is listed by ``engines_requiring_fire()`` and must be fired; this is
+      never waived.
+    * Stack level: the whole stack needs a full static fire when the number of
+      healthy engines falls below the floor,
+      ``effective_min_healthy = min(min_healthy, total_engines)``.
+      The default 30 matches a 33-engine stack tolerating three engines out.
+      Capping at the stack size means a stack smaller than the floor needs every
+      engine healthy (the strictest reading), instead of always failing.
+    """
+
     engines: Dict[str, EngineResidual] = field(default_factory=dict)
     min_healthy: int = 30
 
@@ -244,12 +283,14 @@ class EngineStack:
     def healthy_count(self) -> int:
         return sum(1 for eng in self.engines.values() if not needs_full_static_fire(eng))
 
+    def effective_min_healthy(self) -> int:
+        return min(self.min_healthy, len(self.engines))
+
     def needs_full_static_fire(self) -> bool:
+        """True when healthy engines < effective floor. Per-engine fires: ``engines_requiring_fire``."""
         if not self.engines:
             return False
-        if any(needs_full_static_fire(eng) for eng in self.engines.values()):
-            return True
-        return self.healthy_count() < self.min_healthy
+        return self.healthy_count() < self.effective_min_healthy()
 
     def engines_requiring_fire(self) -> List[str]:
         return [eid for eid, eng in self.engines.items() if needs_full_static_fire(eng)]
@@ -258,7 +299,7 @@ class EngineStack:
         return {
             "total_engines": len(self.engines),
             "healthy_engines": self.healthy_count(),
-            "min_healthy": self.min_healthy,
+            "min_healthy": self.effective_min_healthy(),
             "requires_full_static_fire": self.needs_full_static_fire(),
             "engines_requiring_fire": self.engines_requiring_fire(),
             "min_residual": min((e.residual_confidence for e in self.engines.values()), default=1.0),

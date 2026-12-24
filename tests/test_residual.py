@@ -3,6 +3,7 @@ from datetime import timedelta
 import pytest
 
 from raptor_residual import (
+    hard_limits,
     DigitalTwin,
     EngineResidual,
     EngineStack,
@@ -90,8 +91,6 @@ def test_stack_round_trip(tmp_path):
     assert loaded.engines["R1"].integrity is IntegrityState.DROPPED
 
 
-@pytest.mark.xfail(reason="Pending maths/threshold review (Part B): any single engine needing a fire forces a "
-                   "stack-level fire, so the 30-of-33 healthy floor never changes the decision.", strict=True)
 def test_stack_floor_tolerates_one_degraded_engine():
     stack = EngineStack()
     for i in range(1, 34):
@@ -101,9 +100,58 @@ def test_stack_floor_tolerates_one_degraded_engine():
     assert not stack.needs_full_static_fire()
 
 
-@pytest.mark.xfail(reason="Pending maths/threshold review (Part B): hard limits are low*0.8 and high*1.2, so for "
-                   "a negative lower bound the hard limit (-40 C) sits inside the soft band (-50 C).", strict=True)
 def test_cold_reading_just_below_soft_limit_is_soft_not_hard():
     anomaly, burn, _ = evaluate_sensors(SensorObservation(temperature_c=-45.0))
     # -45 C is inside the normal range (-50..120), so it should not be an anomaly.
     assert not anomaly and burn == 0.0
+
+
+def test_stack_floor_trips_below_thirty_of_thirty_three():
+    stack = EngineStack()
+    for i in range(1, 34):
+        stack.get_or_create(f"R{i}")
+    for i in (1, 2, 3):
+        isolated_check(stack.engines[f"R{i}"], anomaly_detected=True)
+    assert stack.healthy_count() == 30 and not stack.needs_full_static_fire()
+    isolated_check(stack.engines["R4"], anomaly_detected=True)
+    assert stack.healthy_count() == 29 and stack.needs_full_static_fire()
+    assert stack.engines_requiring_fire() == ["R1", "R2", "R3", "R4"]
+
+
+def test_degraded_engine_is_still_listed_for_its_own_fire():
+    stack = EngineStack()
+    for i in range(1, 34):
+        stack.get_or_create(f"R{i}")
+    isolated_check(stack.engines["R7"], anomaly_detected=True)
+    assert stack.engines_requiring_fire() == ["R7"]
+    assert stack.summary()["engines_requiring_fire"] == ["R7"]
+
+
+def test_small_stack_needs_every_engine_healthy():
+    stack = EngineStack()
+    for i in range(1, 4):
+        stack.get_or_create(f"R{i}")
+    assert stack.effective_min_healthy() == 3
+    assert not stack.needs_full_static_fire()
+    isolated_check(stack.engines["R2"], anomaly_detected=True)
+    assert stack.needs_full_static_fire()
+
+
+@pytest.mark.parametrize("low,high,expected", [
+    (250.0, 350.0, (200.0, 420.0)),        # positive bounds: same as low*0.8 / high*1.2
+    (30000.0, 40000.0, (24000.0, 48000.0)),
+    (-50.0, 120.0, (-60.0, 144.0)),        # negative lower bound now outside the soft band
+    (-120.0, -20.0, (-144.0, -16.0)),
+    (0.0, 10.0, (0.0, 12.0)),
+])
+def test_hard_limits_reference_values(low, high, expected):
+    hard_low, hard_high = hard_limits(low, high)
+    assert hard_low == pytest.approx(expected[0]) and hard_high == pytest.approx(expected[1])
+    assert hard_low <= low <= high <= hard_high
+
+
+def test_cold_reading_below_hard_limit_is_anomaly():
+    anomaly, _, reason = evaluate_sensors(SensorObservation(temperature_c=-61.0))
+    assert anomaly and "temperature hard limit" in reason
+    anomaly, burn, reason = evaluate_sensors(SensorObservation(temperature_c=-55.0))
+    assert not anomaly and burn == pytest.approx(0.2) and "soft" in reason

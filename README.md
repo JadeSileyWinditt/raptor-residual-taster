@@ -8,7 +8,9 @@ One-command demonstration of a restart-safe residual confidence decision layer f
 - Integrity field drops only on clear anomaly or contradiction, and stays dropped until a real static fire is recorded (`reset`)
 - **Missing history is never an error**; a missing sensor channel is treated as unknown, never as a nominal reading
 - While integrity is intact, isolated checks + DigitalTwin agreement (≥ 0.7) raise residual confidence and can stand in for a full static fire
-- Stack-level rule: a full static fire is required if any engine needs one. The code also has a minimum-healthy setting (default 30 of 33); with the per-engine rule above, that floor does not currently change the decision. It is under review.
+- Engine-level rule: every engine that needs a static fire is listed and must be fired.
+- Stack-level rule: the whole stack needs a full static fire when healthy engines fall below the floor, min(30, stack size) by default (30 of 33 tolerates three engines out; a smaller stack needs every engine healthy).
+- Sensor limits: readings outside the normal range add a soft burn; readings more than 20 % of the bound beyond it (low − 0.2·|low|, high + 0.2·|high|) are hard anomalies.
 
 ## Run the taster
 
