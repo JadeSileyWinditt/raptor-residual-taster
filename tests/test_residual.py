@@ -60,8 +60,108 @@ def test_time_decay_is_idempotent():
     assert eng.residual_confidence == pytest.approx(once)
 
 
-def test_twin_agreement_is_deterministic():
-    assert DigitalTwin().agreement("R7") == DigitalTwin().agreement("R7")
+def test_twin_agreement_is_deterministic_and_independent_of_engine_id():
+    obs = SensorObservation(chamber_pressure_bar=305.0, turbopump_rpm=35100.0)
+    assert DigitalTwin().agreement("R7", obs) == DigitalTwin().agreement("R7", obs)
+    assert DigitalTwin().agreement("R7", obs) == DigitalTwin().agreement("R8", obs)
+
+
+# Reference point p_ref = 300 bar, N_ref = 35000 rpm, s = 1.
+# p_hat = 300 * N / 35000 [bar];  A = max(0, 1 - |p_obs - p_hat| / 300).
+@pytest.mark.parametrize("pressure,rpm,predicted,agreement", [
+    (300.0, 35000.0, 300.0, 1.0),                    # reference point: exact match
+    (390.0, 35000.0, 300.0, 0.7),                    # +90 bar = 0.3 p_ref: the 0.7 boundary
+    (210.0, 35000.0, 300.0, 0.7),                    # -90 bar: symmetric boundary
+    (390.3, 35000.0, 300.0, 0.699),                  # just past the boundary
+    (450.0, 35000.0, 300.0, 0.5),                    # +150 bar
+    (600.0, 35000.0, 300.0, 0.0),                    # +300 bar: agreement reaches 0
+    (700.0, 35000.0, 300.0, 0.0),                    # beyond: floored at 0
+    (300.0 * 40000.0 / 35000.0, 40000.0, 300.0 * 40000.0 / 35000.0, 1.0),  # on the model line
+    (300.0, 40000.0, 300.0 * 40000.0 / 35000.0, 1.0 - (300.0 * 40000.0 / 35000.0 - 300.0) / 300.0),
+    (310.0, 34800.0, 300.0 * 34800.0 / 35000.0, 1.0 - abs(310.0 - 300.0 * 34800.0 / 35000.0) / 300.0),
+])
+def test_twin_agreement_known_values(pressure, rpm, predicted, agreement):
+    result = DigitalTwin().evaluate(SensorObservation(chamber_pressure_bar=pressure, turbopump_rpm=rpm))
+    assert result.status == "computed"
+    assert result.predicted_pressure_bar == pytest.approx(predicted)
+    assert result.residual_bar == pytest.approx(pressure - predicted)
+    assert result.agreement == pytest.approx(agreement)
+    assert 0.0 <= result.agreement <= 1.0
+
+
+def test_twin_agreement_from_dict_matches_observation():
+    a = DigitalTwin().evaluate({"pressure": 320, "rpm": 36000})
+    b = DigitalTwin().evaluate(SensorObservation(chamber_pressure_bar=320.0, turbopump_rpm=36000.0))
+    assert a == b
+
+
+@pytest.mark.parametrize("obs,status", [
+    (None, "missing_both"),
+    (SensorObservation(chamber_pressure_bar=300.0), "missing_rpm"),
+    (SensorObservation(turbopump_rpm=35000.0), "missing_pressure"),
+    (SensorObservation(chamber_pressure_bar=300.0, turbopump_rpm=0.0), "not_running"),
+    (SensorObservation(chamber_pressure_bar=0.0, turbopump_rpm=-5.0), "not_running"),
+])
+def test_twin_agreement_unknown_is_none_not_agreement(obs, status):
+    result = DigitalTwin().evaluate(obs)
+    assert result.agreement is None and result.status == status
+    assert DigitalTwin().agreement("R1", obs) is None
+
+
+def test_twin_does_not_depend_on_temperature():
+    a = DigitalTwin().evaluate(SensorObservation(305.0, 35100.0, temperature_c=-40.0))
+    b = DigitalTwin().evaluate(SensorObservation(305.0, 35100.0, temperature_c=110.0))
+    assert a.agreement == b.agreement
+
+
+@pytest.mark.parametrize("obs", [
+    SensorObservation(chamber_pressure_bar=-1.0, turbopump_rpm=35000.0),
+    SensorObservation(chamber_pressure_bar=float("nan"), turbopump_rpm=35000.0),
+    SensorObservation(chamber_pressure_bar=300.0, turbopump_rpm=float("inf")),
+])
+def test_twin_rejects_non_physical_readings(obs):
+    with pytest.raises(ValueError):
+        DigitalTwin().evaluate(obs)
+
+
+def test_twin_fixed_agreement_is_returned_as_supplied():
+    assert DigitalTwin(fixed_agreement=0.42).agreement("R1") == 0.42
+    with pytest.raises(ValueError):
+        DigitalTwin(fixed_agreement=1.5)
+
+
+def test_twin_boost_boundary_in_decision():
+    # A = 0.7 exactly (390 bar at 35000 rpm) earns the twin boost; 0.699 does not.
+    at = DigitalTwin().agreement("R1", SensorObservation(390.0, 35000.0))
+    below = DigitalTwin().agreement("R1", SensorObservation(390.3, 35000.0))
+    e1 = isolated_check(EngineResidual("R1", residual_confidence=0.5), digital_twin_agreement=at)
+    e2 = isolated_check(EngineResidual("R2", residual_confidence=0.5), digital_twin_agreement=below)
+    assert e1.residual_confidence == pytest.approx(0.65)
+    assert e2.residual_confidence == pytest.approx(0.55)
+
+
+def test_telemetry_computes_twin_when_not_supplied():
+    stack = EngineStack()
+    eng = stack.get_or_create("R1")
+    eng.residual_confidence = 0.5
+    apply_telemetry_stream(stack, [{"engine_id": "R1", "pressure": 300, "rpm": 35000}])
+    assert eng.residual_confidence == pytest.approx(0.65)  # A = 1.0 >= 0.7: twin boost +0.15
+
+
+def test_telemetry_without_rpm_gets_no_twin_boost():
+    stack = EngineStack()
+    eng = stack.get_or_create("R1")
+    eng.residual_confidence = 0.5
+    apply_telemetry_stream(stack, [{"engine_id": "R1", "pressure": 300}])
+    assert eng.residual_confidence == pytest.approx(0.55)  # unknown twin: ordinary check +0.05
+
+
+def test_telemetry_supplied_twin_is_kept():
+    stack = EngineStack()
+    eng = stack.get_or_create("R1")
+    eng.residual_confidence = 0.5
+    apply_telemetry_stream(stack, [{"engine_id": "R1", "pressure": 300, "rpm": 35000, "twin": 0.4}])
+    assert eng.residual_confidence == pytest.approx(0.55)  # supplied 0.4 < 0.7, not the computed 1.0
 
 
 def test_missing_sensor_channels_are_not_treated_as_nominal():

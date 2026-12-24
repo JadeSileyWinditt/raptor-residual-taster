@@ -29,7 +29,25 @@ pip install pytest
 pytest -q
 ```
 
-Two tests are marked `xfail`: they record threshold questions that are under review and are not yet decided.
+No tests are marked `xfail`.
+
+## Digital twin agreement
+
+The twin agreement is computed by a reduced-order digital twin, not looked up from the engine id.
+The twin predicts chamber pressure from turbopump speed, p_hat = p_ref · N / N_ref, from the pump
+affinity laws and choked-nozzle mass flow, and scores the agreement as
+A = max(0, 1 − |p_obs − p_hat| / p_ref). The reference point (p_ref = 300 bar, N_ref = 35 000 rpm)
+is the centre of the taster's nominal bands, a taster design value rather than a measured Raptor
+operating point. A ≥ 0.7 exactly when the observed pressure is within 90 bar of the model.
+If pressure or rpm is missing, or the engine is not running, the agreement is unknown and no twin
+boost is given. A `twin` value supplied in the telemetry or with `--twin` is used as given.
+
+```bash
+python3 demo.py sensors R9 --pressure 310 --rpm 34800 --temp 42   # twin computed from the readings
+python3 demo.py check R7 --use-twin --pressure 305 --rpm 35100
+```
+
+The derivation, units, assumptions and known-value checks are in [docs/digital_twin_agreement.md](docs/digital_twin_agreement.md).
 
 ## Telemetry example
 
@@ -43,6 +61,7 @@ Copyright © 2026 Jade Siley-Winditt. All rights reserved.
 This taster is provided for evaluation only.  
 The full implementation is **not open source**.  
 Commercial licenses are available — contact jadeavsileywinditt@gmail.com for terms.
+See [COMMERCIAL.md](COMMERCIAL.md) for evaluation access and source licensing.
 
 ## Release Date
 

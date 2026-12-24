@@ -53,11 +53,23 @@ def cmd_check(args):
     stack = load_stack(args.file)
     log = get_log(args.file)
     eng = stack.get_or_create(args.engine)
-    twin_score = args.twin
-    if args.use_twin and twin_score == 0.0:
-        twin = DigitalTwin()
-        twin_score = twin.agreement(args.engine)
-        print(f"DigitalTwin agreement for {args.engine}: {twin_score:.2f}")
+    twin_score = args.twin if args.twin is not None else 0.0
+    if args.use_twin:
+        if args.twin is not None:
+            print(f"Using supplied twin agreement for {args.engine}: {twin_score:.2f}")
+        else:
+            result = DigitalTwin().evaluate(SensorObservation(
+                chamber_pressure_bar=args.pressure, turbopump_rpm=args.rpm))
+            if result.agreement is None:
+                twin_score = 0.0
+                print(f"DigitalTwin agreement for {args.engine}: unknown ({result.status}); "
+                      "no twin boost (give --pressure and --rpm)")
+            else:
+                twin_score = result.agreement
+                print(f"DigitalTwin agreement for {args.engine}: {twin_score:.3f} "
+                      f"(observed {result.chamber_pressure_bar:g} bar, model "
+                      f"{result.predicted_pressure_bar:.1f} bar at {result.turbopump_rpm:g} rpm, "
+                      f"residual {result.residual_bar:+.1f} bar)")
     isolated_check(
         eng,
         observation_ok=not args.bad,
@@ -81,7 +93,12 @@ def cmd_sensors(args):
         temperature_c=args.temp,
     )
     anomaly, burn, reason = evaluate_sensors(obs)
-    twin_score = args.twin
+    if args.twin is not None:
+        twin_score, twin_source = args.twin, "supplied"
+    else:
+        result = DigitalTwin().evaluate(obs)
+        twin_score = 0.0 if result.agreement is None else result.agreement
+        twin_source = f"unknown ({result.status})" if result.agreement is None else "computed"
     isolated_check(
         eng,
         observation_ok=not anomaly,
@@ -93,6 +110,7 @@ def cmd_sensors(args):
     save_stack(stack, args.file)
     fire = needs_full_static_fire(eng)
     print(f"{args.engine}: {reason}")
+    print(f"  twin agreement={twin_score:.3f} ({twin_source})")
     print(f"  confidence={eng.residual_confidence:.2f} integrity={eng.integrity.value} "
           f"{'→ FORCE FIRE' if fire else '→ residual OK'}")
 
@@ -193,8 +211,12 @@ def main():
 
     p_check = sub.add_parser("check", help="Run an isolated check on one engine")
     p_check.add_argument("engine")
-    p_check.add_argument("--twin", type=float, default=0.0)
-    p_check.add_argument("--use-twin", action="store_true")
+    p_check.add_argument("--twin", type=float, default=None,
+                         help="Externally supplied twin agreement in [0, 1]")
+    p_check.add_argument("--use-twin", action="store_true",
+                         help="Compute twin agreement from --pressure [bar] and --rpm")
+    p_check.add_argument("--pressure", type=float, help="Chamber pressure [bar] for --use-twin")
+    p_check.add_argument("--rpm", type=float, help="Turbopump speed [rpm] for --use-twin")
     p_check.add_argument("--bad", action="store_true")
     p_check.add_argument("--burn", type=float, default=0.0)
 
@@ -203,7 +225,8 @@ def main():
     p_sensors.add_argument("--pressure", type=float)
     p_sensors.add_argument("--rpm", type=float)
     p_sensors.add_argument("--temp", type=float)
-    p_sensors.add_argument("--twin", type=float, default=0.0)
+    p_sensors.add_argument("--twin", type=float, default=None,
+                           help="Externally supplied twin agreement; default computes it from the readings")
 
     p_gap = sub.add_parser("gap", help="Record a telemetry gap (missing history is never an error)")
     p_gap.add_argument("engine")
