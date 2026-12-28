@@ -13,6 +13,7 @@ Explicit decision layer:
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 import json
 import os
 from dataclasses import dataclass, field, asdict
@@ -144,6 +145,202 @@ TWIN_REF_TURBOPUMP_RPM = 35000.0        # [rpm]  centre of (30000, 40000) rpm
 TWIN_RESIDUAL_SCALE = 1.0               # [-]    agreement reaches 0 when |residual| = 1.0 * p_ref
 
 
+# ---------------------------------------------------------------------------
+# Digital-twin calibration (see docs/digital_twin_calibration.md).
+#
+# Foundation model: p_hat(N) = k N, with k = p_ref / N_ref [bar/rpm].
+# Upgrade: when paired readings (N_i, p_i) are supplied, k is the least-squares
+# slope through the origin, k = sum(N_i p_i) / sum(N_i^2), and the residual
+# scale s is set from held-out healthy residuals so that the existing boost
+# band |p_obs - p_hat| <= (1 - 0.7) s p_ref equals e_allow.
+# With no calibration data the twin keeps the design values exactly.
+# ---------------------------------------------------------------------------
+
+TWIN_BOOST_THRESHOLD = 0.7          # [-] existing decision threshold for the twin boost
+TWIN_ZERO_RESIDUAL_REL_TOL = 1e-12  # [-] |e| <= tol * max(|p|, |k N|) counts as a zero residual
+
+
+class TwinCalibrationError(ValueError):
+    """Raised when supplied calibration data cannot be used. No value is invented."""
+
+
+@dataclass(frozen=True)
+class TwinCalibration:
+    """Result of calibrating the twin from paired readings.
+
+    slope_bar_per_rpm       [bar/rpm] k = sum(N_i p_i) / sum(N_i^2) over the fit pairs
+    ref_turbopump_rpm       [rpm]     declared reference speed N_ref (kept from the design value)
+    ref_chamber_pressure_bar [bar]    p_ref = k * N_ref
+    residual_scale          [-]       s = e_allow / ((1 - 0.7) p_ref), or the design s when not updated
+    scale_updated           True when s was computed from held-out residuals
+    scale_note              why s was or was not updated
+    coverage                [-]       stated share q in (0, 1] of held-out healthy residuals covered
+    e_allow_bar             [bar]     empirical q-quantile of held-out |p_i - k N_i|; None if no held-out set
+    held_out_abs_residuals_bar [bar]  sorted held-out absolute residuals
+    n_fit, n_held_out       counts of pairs used
+    data_label              caller's description of the data; default says it is not verified as measured
+    """
+
+    slope_bar_per_rpm: float
+    ref_turbopump_rpm: float
+    ref_chamber_pressure_bar: float
+    residual_scale: float
+    scale_updated: bool
+    scale_note: str
+    coverage: float
+    e_allow_bar: Optional[float]
+    held_out_abs_residuals_bar: Tuple[float, ...]
+    n_fit: int
+    n_held_out: int
+    data_label: str
+
+
+def _calibration_pairs(pairs, name: str) -> List[Tuple[float, float]]:
+    """Validate paired readings. Each pair is (N_rpm, p_bar) or a dict with rpm/pressure keys."""
+    if pairs is None:
+        raise TwinCalibrationError(f"cannot calibrate: {name} is missing")
+    if isinstance(pairs, (str, bytes, dict)):
+        raise TwinCalibrationError(f"cannot calibrate: {name} must be a sequence of (rpm, pressure) pairs")
+    try:
+        items = list(pairs)
+    except TypeError:
+        raise TwinCalibrationError(f"cannot calibrate: {name} must be a sequence of (rpm, pressure) pairs")
+    if not items:
+        raise TwinCalibrationError(f"cannot calibrate: {name} is empty")
+    out: List[Tuple[float, float]] = []
+    for idx, item in enumerate(items):
+        if isinstance(item, dict):
+            n = item.get("turbopump_rpm", item.get("rpm"))
+            p = item.get("chamber_pressure_bar", item.get("pressure"))
+            if n is None or p is None:
+                raise TwinCalibrationError(f"cannot calibrate: {name}[{idx}] is missing rpm or pressure")
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            n, p = item
+        else:
+            raise TwinCalibrationError(f"cannot calibrate: {name}[{idx}] must be an (rpm, pressure) pair")
+        if isinstance(n, bool) or isinstance(p, bool):
+            raise TwinCalibrationError(f"cannot calibrate: {name}[{idx}] has a boolean reading")
+        try:
+            n = float(n)
+            p = float(p)
+        except (TypeError, ValueError):
+            raise TwinCalibrationError(f"cannot calibrate: {name}[{idx}] has a non-numeric reading")
+        if not math.isfinite(n) or not math.isfinite(p):
+            raise TwinCalibrationError(f"cannot calibrate: {name}[{idx}] has a non-finite reading (N={n!r}, p={p!r})")
+        if n <= 0:
+            raise TwinCalibrationError(f"cannot calibrate: {name}[{idx}] has N = {n!r} rpm <= 0 (engine not running)")
+        if p < 0:
+            raise TwinCalibrationError(f"cannot calibrate: {name}[{idx}] has negative pressure {p!r} bar")
+        out.append((n, p))
+    return out
+
+
+def empirical_coverage_quantile(values: List[float], coverage: float) -> float:
+    """Smallest value v in `values` such that at least `coverage` of the values are <= v.
+
+    With the values sorted v_(1) <= ... <= v_(m), return v_(j), j = ceil(coverage * m).
+    This is the inverse empirical distribution function (empirical quantile).
+    """
+    m = len(values)
+    if m == 0:
+        raise TwinCalibrationError("cannot calibrate: no held-out residuals")
+    ordered = sorted(values)
+    j = math.ceil(coverage * m - 1e-9)
+    j = min(max(j, 1), m)
+    return ordered[j - 1]
+
+
+def calibrate_twin(
+    fit_pairs,
+    held_out_pairs=None,
+    coverage: float = 1.0,
+    ref_turbopump_rpm: float = TWIN_REF_TURBOPUMP_RPM,
+    design_residual_scale: float = TWIN_RESIDUAL_SCALE,
+    boost_threshold: float = TWIN_BOOST_THRESHOLD,
+    data_label: str = "supplied paired readings, not verified as measured engine data",
+) -> TwinCalibration:
+    """Fit the twin slope and residual scale from paired readings.
+
+    fit_pairs       healthy paired readings (N_i [rpm], p_i [bar]) used to fit k
+    held_out_pairs  healthy paired readings not used in the fit, used for e_allow;
+                    if None, k is fitted and s stays at design_residual_scale
+    coverage        stated share q in (0, 1]; e_allow is the smallest held-out
+                    absolute residual that is >= at least q of them
+    """
+    if isinstance(coverage, bool) or not isinstance(coverage, (int, float)) or not math.isfinite(coverage) \
+            or not 0.0 < coverage <= 1.0:
+        raise TwinCalibrationError(f"cannot calibrate: coverage must be in (0, 1], got {coverage!r}")
+    for label, value in (("reference speed", ref_turbopump_rpm), ("design residual scale", design_residual_scale)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise TwinCalibrationError(f"cannot calibrate: {label} must be positive and finite, got {value!r}")
+    if not isinstance(boost_threshold, (int, float)) or not math.isfinite(boost_threshold) \
+            or not 0.0 <= boost_threshold < 1.0:
+        raise TwinCalibrationError(f"cannot calibrate: boost threshold must be in [0, 1), got {boost_threshold!r}")
+
+    fit = _calibration_pairs(fit_pairs, "fit_pairs")
+    # Exact rational sums of the stored readings, rounded once to float, so a fit
+    # that should recover a slope is not moved by intermediate rounding.
+    sum_np_exact = sum((Fraction(n) * Fraction(p) for n, p in fit), Fraction(0))
+    sum_nn_exact = sum((Fraction(n) * Fraction(n) for n, _ in fit), Fraction(0))
+    if sum_nn_exact <= 0:
+        raise TwinCalibrationError("cannot calibrate: sum of N^2 is zero")
+    try:
+        k = float(sum_np_exact / sum_nn_exact)
+    except OverflowError:
+        raise TwinCalibrationError("cannot calibrate: fitted slope is not finite")
+    if not math.isfinite(k) or k <= 0.0:
+        raise TwinCalibrationError(f"cannot calibrate: fitted slope k = {k!r} bar/rpm is not positive")
+    p_ref = k * ref_turbopump_rpm
+    if not math.isfinite(p_ref) or p_ref <= 0.0:
+        raise TwinCalibrationError("cannot calibrate: calibrated reference pressure is not positive and finite")
+
+    s = float(design_residual_scale)
+    updated = False
+    e_allow: Optional[float] = None
+    residuals: Tuple[float, ...] = ()
+    n_held = 0
+    if held_out_pairs is None:
+        note = "no held-out readings supplied; residual scale kept at the design value"
+    else:
+        held = _calibration_pairs(held_out_pairs, "held_out_pairs")
+        n_held = len(held)
+        abs_res = []
+        for n, p in held:
+            p_hat = k * n
+            e = abs(p - p_hat)
+            if e <= TWIN_ZERO_RESIDUAL_REL_TOL * max(abs(p), abs(p_hat)):
+                e = 0.0
+            abs_res.append(e)
+        residuals = tuple(sorted(abs_res))
+        e_allow = empirical_coverage_quantile(abs_res, float(coverage))
+        if e_allow == 0.0:
+            # s = 0 would make A = 1 - |r| / s undefined. Keep the design scale.
+            note = "e_allow is zero (held-out readings lie on the fitted line at this coverage); residual scale kept at the design value"
+        else:
+            s_new = e_allow / ((1.0 - boost_threshold) * p_ref)
+            if not math.isfinite(s_new) or s_new <= 0.0:
+                raise TwinCalibrationError("cannot calibrate: computed residual scale is not positive and finite")
+            s = s_new
+            updated = True
+            note = "residual scale computed from held-out healthy residuals"
+
+    return TwinCalibration(
+        slope_bar_per_rpm=k,
+        ref_turbopump_rpm=float(ref_turbopump_rpm),
+        ref_chamber_pressure_bar=p_ref,
+        residual_scale=s,
+        scale_updated=updated,
+        scale_note=note,
+        coverage=float(coverage),
+        e_allow_bar=e_allow,
+        held_out_abs_residuals_bar=residuals,
+        n_fit=len(fit),
+        n_held_out=n_held,
+        data_label=str(data_label),
+    )
+
+
+
 @dataclass(frozen=True)
 class TwinResult:
     """Digital-twin agreement between the reduced-order model and the observed sensors.
@@ -206,6 +403,7 @@ class DigitalTwin:
         ref_chamber_pressure_bar: float = TWIN_REF_CHAMBER_PRESSURE_BAR,
         ref_turbopump_rpm: float = TWIN_REF_TURBOPUMP_RPM,
         residual_scale: float = TWIN_RESIDUAL_SCALE,
+        calibration: Optional[TwinCalibration] = None,
     ):
         if not ref_chamber_pressure_bar > 0 or not ref_turbopump_rpm > 0 or not residual_scale > 0:
             raise ValueError("twin reference pressure, reference speed and residual scale must be positive")
@@ -215,6 +413,49 @@ class DigitalTwin:
         self.ref_chamber_pressure_bar = float(ref_chamber_pressure_bar)
         self.ref_turbopump_rpm = float(ref_turbopump_rpm)
         self.residual_scale = float(residual_scale)
+        self._design_ref_chamber_pressure_bar = self.ref_chamber_pressure_bar
+        self._design_residual_scale = self.residual_scale
+        # Calibration is used only when a TwinCalibration is supplied. Otherwise the
+        # design values and the original arithmetic are kept exactly.
+        self.calibration: Optional[TwinCalibration] = None
+        self.slope_bar_per_rpm = self.ref_chamber_pressure_bar / self.ref_turbopump_rpm
+        if calibration is not None:
+            if not isinstance(calibration, TwinCalibration):
+                raise TypeError("calibration must be a TwinCalibration from calibrate_twin()")
+            if calibration.ref_turbopump_rpm != self.ref_turbopump_rpm:
+                raise ValueError("calibration was made for a different reference speed")
+            self.calibration = calibration
+            self.slope_bar_per_rpm = calibration.slope_bar_per_rpm
+            self.ref_chamber_pressure_bar = calibration.ref_chamber_pressure_bar
+            self.residual_scale = calibration.residual_scale
+
+    @classmethod
+    def calibrated(
+        cls,
+        fit_pairs,
+        held_out_pairs=None,
+        coverage: float = 1.0,
+        ref_turbopump_rpm: float = TWIN_REF_TURBOPUMP_RPM,
+        data_label: str = "supplied paired readings, not verified as measured engine data",
+    ) -> "DigitalTwin":
+        """Twin using k and s fitted from paired readings. Raises TwinCalibrationError if they cannot be fitted."""
+        cal = calibrate_twin(
+            fit_pairs,
+            held_out_pairs=held_out_pairs,
+            coverage=coverage,
+            ref_turbopump_rpm=ref_turbopump_rpm,
+            data_label=data_label,
+        )
+        return cls(ref_turbopump_rpm=ref_turbopump_rpm, calibration=cal)
+
+    def without_calibration(self) -> "DigitalTwin":
+        """Foundation twin: design p_ref, N_ref and s, with any calibration removed."""
+        return DigitalTwin(
+            fixed_agreement=self.fixed_agreement,
+            ref_chamber_pressure_bar=self._design_ref_chamber_pressure_bar,
+            ref_turbopump_rpm=self.ref_turbopump_rpm,
+            residual_scale=self._design_residual_scale,
+        )
 
     @staticmethod
     def _reading(observation, *names: str) -> Optional[float]:
@@ -240,6 +481,9 @@ class DigitalTwin:
             return TwinResult(None, status, p, n)
         if n <= 0:
             return TwinResult(None, "not_running", p, n)
+        # Same expression with or without calibration. When a calibration recovers
+        # the design reference pressure, the prediction is bit-identical to the design model.
+        # p_ref / N_ref = k, so this is p_hat = k N.
         predicted = self.ref_chamber_pressure_bar * n / self.ref_turbopump_rpm
         residual = p - predicted
         r = residual / self.ref_chamber_pressure_bar
