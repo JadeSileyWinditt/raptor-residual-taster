@@ -1,8 +1,8 @@
 # Digital twin calibration: derivation, coverage and ground-test results
 
-Status: built on a scratch copy for Jade to check. The maths below was sent to Jade on 28 December 2026 and has not yet been checked by her. Ground tests on this computer only; not proof for orbit. Not a measured Raptor calibration. Not buyer-ready.
+Status: the calibration method was merged to main on 28 December 2026 at 6244e5e, after the known-value checks held and Jade said "If the maths work then yes". Ground tests on this computer only; not proof for orbit. Not a measured Raptor calibration. The design-value label stays until paired measured pressure and speed readings are supplied.
 
-Scratch copy of `JadeSileyWinditt/raptor-residual-taster` at `44bddadbd92afd061b8f00095e9ee83445d40ab3`. The public repository and the site were not changed.
+This note is on `main` of `JadeSileyWinditt/raptor-residual-taster`. The earlier public release `v0.1.2-taster` points at `44bddad`.
 
 ## Foundation
 
