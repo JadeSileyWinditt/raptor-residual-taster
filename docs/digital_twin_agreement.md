@@ -1,6 +1,6 @@
 # Digital twin agreement: definition, derivation and checks
 
-Status: maths for Jade to check. Ground tests on the development computer only; not proof for orbit.
+Status: the maths passed on the software. Ground tests on the development computer only; not proof for orbit.
 
 ## What changed
 
