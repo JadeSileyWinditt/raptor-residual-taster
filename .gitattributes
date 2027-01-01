@@ -1,0 +1,4 @@
+*.rs linguist-language=Rust
+rust/** linguist-vendored=false
+rust/** linguist-generated=false
+rust/** linguist-documentation=false
